@@ -337,29 +337,48 @@ server.registerTool(
     withPage(async (page) => {
       const url = /^\d+$/.test(job.trim()) ? `${BASE}/jobs/view/${job.trim()}/` : job.trim();
       await goto(page, url);
-      await waitAny(page, S.jobTitle, { label: 'the job posting' });
+      await settle(3500);
 
-      const detail = await page.evaluate(
-        (sel) => {
-          const pick = (root, cands) => {
-            for (const c of cands) {
-              const el = root.querySelector(c);
-              if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
+      // The posting has no h1 and hashed classes; the tab title carries
+      // "<role> | <company> | LinkedIn" and the body sits under an
+      // "About the job" heading.
+      const detail = await page.evaluate(() => {
+        const main = document.querySelector('main');
+        let description = '';
+        if (main) {
+          for (const h of main.querySelectorAll('h2')) {
+            if (/about the job/i.test(h.innerText || '')) {
+              const sec = h.closest('section') || h.parentElement;
+              description = (sec?.innerText || '').trim();
+              break;
             }
-            return '';
-          };
-          return {
-            title: pick(document, sel.jobTitle),
-            company: pick(document, sel.jobCompany),
-            description: pick(document, sel.jobDescription),
-          };
-        },
-        S
-      );
+          }
+          if (!description) {
+            // Fall back to the largest text block on the page.
+            const blocks = [...main.querySelectorAll('section,div')]
+              .map((e) => (e.innerText || '').trim())
+              .filter((t) => t.length > 400)
+              .sort((a, b) => b.length - a.length);
+            description = blocks[0] || '';
+          }
+        }
+        return { title: document.title, description };
+      });
+
+      const [role, company] = (detail.title || '')
+        .replace(/\s*\|\s*LinkedIn\s*$/, '')
+        .split('|')
+        .map((s) => s.trim());
+
+      // The section wrapping "About the job" also contains the apply chrome;
+      // keep only what follows the heading.
+      let body = detail.description || '';
+      const at = body.search(/^About the job\s*$/m);
+      if (at >= 0) body = body.slice(at).replace(/^About the job\s*/m, '').trim();
 
       return text(
-        `${detail.title}${detail.company ? ` — ${detail.company}` : ''}\n\n${
-          detail.description || '(description not found)'
+        `${role || '(title not found)'}${company ? ` — ${company}` : ''}\n\n${
+          body || '(description not found)'
         }`
       );
     })
@@ -378,45 +397,45 @@ server.registerTool(
   },
   async ({ profile }) =>
     withPage(async (page) => {
-      const slug = profile.includes('linkedin.com')
+      const url = profile.includes('linkedin.com')
         ? profile.trim()
         : `${BASE}/in/${profile.trim().replace(/^\/+|\/+$/g, '')}/`;
-      await goto(page, slug);
-      await waitAny(page, S.profileName, { label: 'the profile header' });
+      await goto(page, url);
+      await settle(4000);
 
-      const data = await page.evaluate(
-        (sel) => {
-          const pick = (root, cands) => {
-            for (const c of cands) {
-              const el = root.querySelector(c);
-              if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
-            }
-            return '';
-          };
-          const sections = [...document.querySelectorAll('section')]
-            .map((s) => (s.innerText || '').replace(/\s+\n/g, '\n').trim())
-            .filter((t) => t.length > 60)
-            .slice(0, 8);
-          return {
-            name: pick(document, sel.profileName),
-            headline: pick(document, sel.profileHeadline),
-            location: pick(document, sel.profileLocation),
-            sections,
-          };
-        },
-        S
-      );
+      // Profile pages use hashed classes and carry no h1, so read the document
+      // title for the name and key each section off its own h2 heading.
+      const data = await page.evaluate(() => {
+        const main = document.querySelector('main');
+        if (!main) return null;
+        const secs = [...main.querySelectorAll('section')];
+        const header = secs.length ? (secs[0].innerText || '').trim() : '';
+
+        const named = [];
+        const seen = new Set();
+        for (const sec of secs) {
+          const h = sec.querySelector('h2');
+          if (!h) continue;
+          const heading = (h.innerText || '').trim();
+          const body = (sec.innerText || '').trim();
+          if (!heading || seen.has(heading)) continue;
+          if (body.length < heading.length + 30) continue;
+          seen.add(heading);
+          named.push({ heading, body });
+        }
+        return { title: document.title, header, named };
+      });
+
+      if (!data) return text('Could not read the profile page — no <main> element found.');
+
+      const name = (data.title || '').replace(/\s*\|\s*LinkedIn\s*$/, '').trim();
+      const wanted = /^(about|experience|education|featured|skills|licenses|projects|honors)/i;
+      const sections = data.named
+        .filter((s) => wanted.test(s.heading))
+        .map((s) => `## ${s.heading}\n${s.body.slice(0, 1500)}`);
 
       return text(
-        [
-          data.name,
-          data.headline,
-          data.location,
-          '',
-          ...data.sections.map((s) => s.slice(0, 1200)),
-        ]
-          .filter(Boolean)
-          .join('\n')
+        [name, '', data.header.slice(0, 400), '', ...sections].filter(Boolean).join('\n')
       );
     })
 );
@@ -431,30 +450,34 @@ server.registerTool(
   async ({ limit }) =>
     withPage(async (page) => {
       await goto(page, '/mynetwork/invite-connect/connections/');
-      await waitAny(page, S.connectionCard, { label: 'your connections list' });
-      await settle(1200);
+      await settle(4000);
 
-      const rows = await page.evaluate(
-        (sel) => {
-          const pick = (root, cands) => {
-            for (const c of cands) {
-              const el = root.querySelector(c);
-              if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
-            }
-            return '';
-          };
-          return [...document.querySelectorAll(sel.connectionCard.join(','))].map((el) => ({
-            name: pick(el, sel.connectionName),
-            occupation: pick(el, sel.connectionOccupation),
-          }));
-        },
-        S
-      );
+      // Class names here are hashed per build; profile links are not.
+      const rows = await page.evaluate(() => {
+        const main = document.querySelector('main');
+        if (!main) return [];
+        const seen = new Set();
+        const out = [];
+        for (const a of main.querySelectorAll('a[href*="/in/"]')) {
+          const href = (a.getAttribute('href') || '').split('?')[0];
+          const lines = (a.innerText || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean);
+          if (!href || !lines.length || seen.has(href)) continue;
+          seen.add(href);
+          out.push({
+            name: lines[0],
+            occupation: lines.slice(1).join(' ').slice(0, 120),
+            url: href,
+          });
+        }
+        return out;
+      });
 
       const lines = rows
-        .filter((r) => r.name)
         .slice(0, limit)
-        .map((r) => `${r.name}${r.occupation ? ` — ${r.occupation}` : ''}`);
+        .map((r) => `${r.name}${r.occupation ? ` — ${r.occupation}` : ''}\n  ${r.url}`);
 
       return text(lines.length ? lines.join('\n') : 'No connections found.');
     })
@@ -510,32 +533,48 @@ server.registerTool(
   async ({ limit }) =>
     withPage(async (page) => {
       await goto(page, '/feed/');
-      await waitAny(page, S.feedPost, { label: 'the feed' });
-      await settle(1500);
+      await settle(3000);
+      await page.evaluate(() => window.scrollBy(0, 1500));
+      await settle(2500);
 
-      const posts = await page.evaluate(
-        (sel) => {
-          const pick = (root, cands) => {
-            for (const c of cands) {
-              const el = root.querySelector(c);
-              if (el && el.innerText && el.innerText.trim()) return el.innerText.trim();
-            }
-            return '';
-          };
-          return [...document.querySelectorAll(sel.feedPost.join(','))].map((el) => ({
-            author: pick(el, sel.feedAuthor),
-            body: pick(el, sel.feedText),
-          }));
-        },
-        S
-      );
+      // The feed's class names are hashed per build and its action buttons are
+      // icons, so neither is matchable. Each post does carry a "Feed post"
+      // label in the text, which is what we split on.
+      const posts = await page.evaluate(() => {
+        const main = document.querySelector('main');
+        if (!main) return [];
+        const raw = main.innerText || '';
+        const start = raw.search(/^Sort by/m);
+        const tail = start >= 0 ? raw.slice(start) : raw;
+
+        return tail
+          .split(/\n(?=Feed post\b)/g)
+          .slice(1)
+          .map((chunk) => {
+            const lines = chunk
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .filter((l) => l !== 'Feed post');
+            // Drop social-proof lines: "<name> likes this", "<name> reposted
+            // this", "<name> follows this page". They all end in "this[ page]",
+            // which an author line effectively never does.
+            while (lines.length && /\bthis( page)?$/i.test(lines[0])) lines.shift();
+            const author = lines.shift() || '';
+            return { author, body: lines.join(' ') };
+          })
+          .filter((p) => p.author && p.body.length > 40);
+      });
 
       const lines = posts
-        .filter((p) => p.author || p.body)
         .slice(0, limit)
-        .map((p, i) => `${i + 1}. ${p.author || '?'}\n   ${(p.body || '(no text)').slice(0, 600)}`);
+        .map((p, i) => `${i + 1}. ${p.author}\n   ${p.body.slice(0, 600)}`);
 
-      return text(lines.length ? lines.join('\n\n') : 'No posts found.');
+      return text(
+        lines.length
+          ? lines.join('\n\n')
+          : 'No posts found — the feed may still be loading, or LinkedIn changed its structure again.'
+      );
     })
 );
 

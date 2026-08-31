@@ -46,12 +46,35 @@ draft or undo, and a post is public. Confirm wording before calling them.
 `send_message` refuses when the name matches zero or several threads rather than
 guessing.
 
-## Selectors will rot
+**Tested:** all eight read-only tools verified working against a live account
+(2026-08-31). `send_message` and `create_post` are deliberately untested — doing
+so would mean writing to a real inbox and a real public feed.
 
-LinkedIn reskins often. Every selector lives in `selectors.js` as a list of
-candidates tried in order, so a rename usually breaks one tool rather than the
-server. When a tool reports "couldn't find X on the page", open the page in the
-`node login.js` window, inspect it, and add the new selector to that list.
+## Two kinds of page, two extraction strategies
+
+Verified against a live account on 2026-08-31. LinkedIn is mid-migration and the
+two halves need different handling:
+
+**Stable class names** — messaging and job *search*. These still use semantic
+classes (`.msg-conversation-listitem`, `.job-card-container`), so those tools
+select on them. Those selectors live in `selectors.js` as ordered candidate
+lists; when a tool reports "couldn't find X on the page", inspect the page and
+add the new class there.
+
+**Hashed class names** — feed, profile, job detail, connections. These now ship
+classes like `_596b43a0` that change every build, and carry **no `h1` at all**.
+Class selectors are worthless here, so those four tools key off structure and
+semantics instead, which survives a reskin:
+
+| Tool | What it keys off |
+| --- | --- |
+| `get_profile` | `document.title` for the name; each `section` keyed by its own `h2` |
+| `get_job` | `document.title` (`<role> \| <company> \| LinkedIn`); body under the "About the job" heading |
+| `list_connections` | `main a[href*="/in/"]`, deduped by href |
+| `read_feed` | `main.innerText` split on the "Feed post" label — the feed's action buttons are icons with no text |
+
+If LinkedIn migrates messaging and job search to hashed classes too, those tools
+will need the same treatment rather than new selectors.
 
 Two deliberate choices you should keep:
 
