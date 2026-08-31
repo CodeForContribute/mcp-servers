@@ -108,6 +108,22 @@ the same way, and restores `id.remote`, which the library's own
 override should be deleted rather than left to shadow a working implementation.
 Checked 2026-08-31: npm latest is still 1.34.7, so the patch is still required.
 
+## Deleting messages does not work
+
+There is deliberately no delete tool: on the current WhatsApp Web build,
+whatsapp-web.js 1.34.7 cannot delete a message at all, and fails **silently**.
+
+`Message.delete(true)` first asks `canSenderRevokeMsg(msg)`, which returns
+`false` even for your own message sent a minute ago — another casualty of the
+id rename above. With that false, the library skips the revoke and falls through
+to a local delete that doesn't stick. Nothing throws, so the call looks like it
+succeeded. Calling `Cmd.sendRevokeMsgs` directly, bypassing the capability
+check, also returns without error and changes nothing.
+
+Verified 2026-08-31 against WhatsApp Web 2.3000.1046397296. If you add a delete
+tool later, **assert the message is actually gone by re-fetching** — the return
+value tells you nothing. Until then, delete on the phone.
+
 ## Ad-hoc use without Claude Code
 
 `call.js` drives the server over stdio from the shell, which is handy for
