@@ -191,6 +191,7 @@ server.registerTool(
 
       const lines = msgs
         .filter((m) => m.body)
+        .filter((m, i, arr) => i === 0 || m.body !== arr[i - 1].body)
         .slice(-limit)
         .map((m) => `${m.when ? `[${m.when}] ` : ''}${m.sender || '?'}: ${m.body}`);
 
@@ -388,7 +389,12 @@ server.registerTool(
       const lines = jobs
         .filter((j) => j.title)
         .slice(0, limit)
-        .map((j) => `${j.title} — ${j.company || '?'}${j.location ? ` · ${j.location}` : ''}\n  ${j.url}`);
+        .map((j) => {
+          // The title element carries a visually-hidden a11y copy, so its text
+          // is "Title\nTitle with verification". Keep the first line.
+          const title = j.title.split('\n')[0].replace(/\s+with verification$/i, '').trim();
+          return `${title} — ${j.company || '?'}${j.location ? ` · ${j.location}` : ''}\n  ${j.url}`;
+        });
 
       return text(lines.length ? lines.join('\n') : `No jobs found for "${keywords}".`);
     })
