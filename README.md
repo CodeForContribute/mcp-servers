@@ -27,17 +27,46 @@ don't run `login.js` while Claude Code is actively using the WhatsApp tools.
 | `list_chats` | Recent chats, newest first, with ids and unread counts |
 | `search_contacts` | Find a contact by name or number, get their chat id |
 | `get_messages` | Recent messages from one chat, oldest first |
-| `send_message` | Send a text message to one chat |
+| `download_media` | Save an attachment from one message to disk |
+| `send_message` | Send text and/or an attachment to one chat |
 
-`get_messages` and `send_message` accept a name fragment ("alice") or a full id
-(`91XXXXXXXXXX@c.us`). Ambiguous names come back as a list to pick from, and
-nothing is sent until the reference resolves to exactly one chat. `send_message`
-also accepts a full id with no existing thread.
+`get_messages` and `send_message` accept a name fragment ("alice"), a bare
+phone number, or a full id in either namespace. Ambiguous names come back as a
+list to pick from, and nothing is sent until the reference resolves to exactly
+one chat.
+
+WhatsApp now addresses chats by **LID** (`20XXXXXXXXXXXXX@lid`) while contacts
+are still keyed by phone number (`91XXXXXXXXXX@c.us`), so the two namespaces
+don't match on their own. `resolveChat` bridges them: contacts carry both
+identifiers, so a number or `@c.us` id is mapped to the LID chat before lookup.
+
+### History is only as deep as the device has synced
+
+`get_messages` returns what WhatsApp Web has loaded, which can be far less than
+you asked for — and it says so in its header when it comes up short. Pass
+`deep: true` to ask the phone to sync older history first; the reply reports
+whether that actually found anything.
+
+### Sending
+
+`send_message` takes `message`, `media_path` (attachment, with `message` as the
+caption), and `reply_to` (a message id to quote — get one from `get_messages`
+with `show_ids: true`). A number with no existing thread is checked against
+WhatsApp with `getNumberId` before anything is sent, so a wrong number fails
+loudly instead of silently.
 
 ## Notes
 
 - `send_message` really delivers — there is no draft or undo. Confirm recipient
   and wording before calling it.
+- Attachments download to `media/` (gitignored) unless `out_dir` is given.
+- Only one process may boot WhatsApp at a time. `lock.js` enforces this with a
+  pidfile in `.wwebjs_auth/`, so a second `server.js` (Claude Code spawns one per
+  session) or a stray `login.js` fails with a clear message instead of corrupting
+  the profile. Stale locks from crashed processes are reclaimed automatically.
+- Idle `server.js` processes accumulate — one per Claude Code session. They cost
+  ~70 MB each and only the one that booted Chrome holds the session; reap them
+  with `pkill -f whatsapp-mcp/server.js`.
 - WhatsApp Web boots lazily on the first tool call and takes ~10-30s; later
   calls reuse the same session.
 - Uses system Chrome. Override with `WHATSAPP_MCP_CHROME=/path/to/chrome`.
@@ -59,8 +88,15 @@ look like an auth problem when it isn't.
 `_serialized ?? $1` and skipping the group-metadata lookup we don't need. This
 lives in our code rather than in `node_modules` so `npm install` can't wipe it.
 
+The same `_serialized` -> `$1` rename also breaks **message** ids, which made
+every `msg.id._serialized` undefined — so no message could be fetched by id, and
+replies and media downloads were impossible. `patch.js` normalizes message ids
+the same way, and restores `id.remote`, which the library's own
+`getMessageModel` overwrites with `undefined` when it can't read the Wid.
+
 **Revisit when upgrading whatsapp-web.js** — once upstream fixes this, the
 override should be deleted rather than left to shadow a working implementation.
+Checked 2026-08-31: npm latest is still 1.34.7, so the patch is still required.
 
 ## Ad-hoc use without Claude Code
 

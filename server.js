@@ -1,20 +1,32 @@
 /**
  * MCP server over a logged-in WhatsApp Web session: read chats and messages,
- * and send text messages.
+ * and send text or media.
  *
  * Requires a session created by `node login.js` first.
  * stdout is reserved for JSON-RPC — everything else goes to stderr.
  */
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, extname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import wweb from 'whatsapp-web.js';
 import { createClient } from './client.js';
 import { applyRuntimePatches } from './patch.js';
+import { acquireLock } from './lock.js';
+
+const { MessageMedia } = wweb;
 
 // whatsapp-web.js and puppeteer chatter on stdout would corrupt the protocol.
 console.log = (...args) => console.error(...args);
 
+const HERE = dirname(fileURLToPath(import.meta.url));
 const READY_TIMEOUT_MS = 120_000;
+/** Where downloaded attachments land, unless the caller names a directory. */
+const MEDIA_DIR = join(HERE, 'media');
+/** How long to let the phone push history after a syncHistory() request. */
+const HISTORY_SYNC_WAIT_MS = 6_000;
 
 let clientPromise = null;
 let client = null;
@@ -24,6 +36,16 @@ function getClient() {
   if (clientPromise) return clientPromise;
 
   clientPromise = new Promise((resolve, reject) => {
+    // Claude Code spawns one server per session; only the first to actually
+    // boot WhatsApp may touch the profile.
+    let releaseLock;
+    try {
+      releaseLock = acquireLock(`whatsapp-mcp server.js`);
+    } catch (err) {
+      clientPromise = null;
+      return reject(err);
+    }
+
     const c = createClient();
     const timer = setTimeout(() => {
       reject(new Error(`WhatsApp Web did not become ready within ${READY_TIMEOUT_MS / 1000}s.`));
@@ -32,6 +54,7 @@ function getClient() {
     const fail = (err) => {
       clearTimeout(timer);
       c.destroy().catch(() => {});
+      releaseLock();
       clientPromise = null; // allow a later retry
       reject(err);
     };
@@ -76,18 +99,30 @@ function formatTimestamp(unixSeconds) {
 /** Non-text messages have an empty body; describe them instead of dropping them. */
 function describeBody(msg) {
   const body = (msg.body || '').trim();
+  if (msg.hasMedia) return body ? `<${msg.type}> ${body}` : `<${msg.type}>`;
   if (body) return body;
-  if (msg.hasMedia) return `<${msg.type}>`;
   if (msg.type && msg.type !== 'chat') return `<${msg.type}>`;
   return '<empty>';
 }
 
 const text = (s) => ({ content: [{ type: 'text', text: s }] });
 
+const digitsOf = (s) => String(s ?? '').replace(/\D/g, '');
+/** The local part of a WhatsApp id: `91555...@c.us` -> `91555...`. */
+const idUser = (chat) => String(chat?.id?._serialized ?? '').split('@')[0];
+/** Anything of the form `<something>@<domain>` is an id, not a name. */
+const looksLikeId = (ref) => /@[a-z.]+$/i.test(ref);
+
 /**
  * Resolve a user-supplied chat reference to a single chat.
- * Accepts a full WhatsApp id (`91xxxxxxxxxx@c.us`) or a case-insensitive
- * substring of the chat name. Returns { chat } or { candidates }.
+ *
+ * Accepts a full WhatsApp id, a bare phone number, or a case-insensitive
+ * substring of the chat name. WhatsApp now addresses chats by LID
+ * (`2082...@lid`) while contacts are still keyed by phone number
+ * (`9162...@c.us`), so a plain id comparison misses; contacts carry both
+ * identifiers, and we use them to bridge the two namespaces.
+ *
+ * Returns { chat } or { candidates }.
  */
 async function resolveChat(c, ref) {
   const chats = await c.getChats();
@@ -95,6 +130,22 @@ async function resolveChat(c, ref) {
 
   const byId = chats.find((ch) => ch.id?._serialized?.toLowerCase() === needle);
   if (byId) return { chat: byId };
+
+  // Numeric reference: a phone number or a LID, with or without a domain.
+  const refDigits = digitsOf(needle.split('@')[0]);
+  if (refDigits.length >= 6) {
+    const direct = chats.find((ch) => idUser(ch) === refDigits);
+    if (direct) return { chat: direct };
+
+    const aliases = new Set([refDigits]);
+    for (const ct of await c.getContacts()) {
+      const ids = [digitsOf(String(ct.id?._serialized ?? '').split('@')[0]), digitsOf(ct.number)]
+        .filter(Boolean);
+      if (ids.includes(refDigits)) ids.forEach((i) => aliases.add(i));
+    }
+    const bridged = chats.find((ch) => aliases.has(idUser(ch)));
+    if (bridged) return { chat: bridged };
+  }
 
   const named = chats.filter((ch) => (ch.name || '').toLowerCase().includes(needle));
   if (named.length === 1) return { chat: named[0] };
@@ -106,7 +157,18 @@ async function resolveChat(c, ref) {
   return { candidates: [] };
 }
 
-const server = new McpServer({ name: 'whatsapp', version: '1.0.0' });
+/** Shared "I couldn't pin this down to one chat" reply. */
+function unresolved(chatRef, candidates, suffix = '') {
+  if (!candidates.length) {
+    return text(
+      `No chat matching "${chatRef}"${suffix} Try list_chats or search_contacts to find the right name or id.`
+    );
+  }
+  const list = candidates.map((ch) => `- ${ch.name} — id: ${ch.id._serialized}`).join('\n');
+  return text(`"${chatRef}" matches several chats${suffix} Use one of these ids:\n${list}`);
+}
+
+const server = new McpServer({ name: 'whatsapp', version: '1.1.0' });
 
 server.registerTool(
   'list_chats',
@@ -140,7 +202,8 @@ server.registerTool(
   {
     title: 'Search WhatsApp contacts',
     description:
-      'Find WhatsApp contacts whose name, saved name or phone number matches a query. Use this to get the chat id for get_messages.',
+      'Find WhatsApp contacts whose name, saved name or phone number matches a query. ' +
+      'The id it returns can be passed to get_messages or send_message.',
     inputSchema: {
       query: z.string().min(1).describe('Name or number fragment to search for'),
       limit: z.number().int().min(1).max(100).default(20),
@@ -172,29 +235,50 @@ server.registerTool(
   {
     title: 'Get WhatsApp messages',
     description:
-      'Fetch recent messages from one WhatsApp chat, oldest first. The chat can be given as a name (or part of one) or a full chat id.',
+      'Fetch recent messages from one WhatsApp chat, oldest first. The chat can be given as a ' +
+      'name (or part of one), a phone number, or a full id. Only history already synced to this ' +
+      'linked device is available; the reply says so when it returns fewer messages than asked for.',
     inputSchema: {
-      chat: z.string().min(1).describe('Chat name, part of a name, or a full id like 91XXXXXXXXXX@c.us'),
+      chat: z
+        .string()
+        .min(1)
+        .describe('Chat name, part of a name, a phone number, or a full id'),
       limit: z.number().int().min(1).max(500).default(50).describe('How many recent messages to fetch'),
+      show_ids: z
+        .boolean()
+        .default(false)
+        .describe('Append each message id, needed for download_media and replies'),
+      deep: z
+        .boolean()
+        .default(false)
+        .describe('Ask the phone to sync older history first, then refetch. Slower.'),
+      mark_read: z.boolean().default(false).describe('Mark the chat as read after fetching'),
     },
   },
-  async ({ chat: chatRef, limit }) => {
+  async ({ chat: chatRef, limit, show_ids, deep, mark_read }) => {
     const c = await getClient();
     const { chat, candidates } = await resolveChat(c, chatRef);
+    if (!chat) return unresolved(chatRef, candidates, '.');
 
-    if (!chat) {
-      if (!candidates.length) {
-        return text(
-          `No chat matching "${chatRef}". Try list_chats or search_contacts to find the right name or id.`
-        );
+    let messages = await chat.fetchMessages({ limit });
+    let syncNote = '';
+
+    // WhatsApp Web only holds what the linked device has synced. If we came up
+    // short, ask the phone for more and try once more.
+    if (deep && messages.length < limit) {
+      const before = messages.length;
+      try {
+        await chat.syncHistory();
+        await new Promise((r) => setTimeout(r, HISTORY_SYNC_WAIT_MS));
+        messages = await chat.fetchMessages({ limit });
+        syncNote =
+          messages.length > before
+            ? ` History sync added ${messages.length - before} older message(s).`
+            : ' History sync returned nothing more; the phone has no older history for this chat.';
+      } catch (err) {
+        syncNote = ` History sync failed: ${err.message}`;
       }
-      const list = candidates
-        .map((ch) => `- ${ch.name} — id: ${ch.id._serialized}`)
-        .join('\n');
-      return text(`"${chatRef}" matches several chats — call get_messages again with one of these ids:\n${list}`);
     }
-
-    const messages = await chat.fetchMessages({ limit });
 
     // Group messages need a per-sender lookup; cache it so a long thread
     // doesn't fire one request per message.
@@ -216,13 +300,74 @@ server.registerTool(
 
     const lines = [];
     for (const msg of messages) {
+      // A media id is the only way to fetch the attachment, so always show it.
+      const id = show_ids || msg.hasMedia ? ` [id: ${msg.id?._serialized ?? '?'}]` : '';
       lines.push(
-        `[${formatTimestamp(msg.timestamp)}] ${await senderName(msg)}: ${describeBody(msg)}`
+        `[${formatTimestamp(msg.timestamp)}] ${await senderName(msg)}: ${describeBody(msg)}${id}`
       );
     }
 
-    const header = `Chat: ${chat.name || chat.id._serialized}${chat.isGroup ? ' (group)' : ''} — ${lines.length} message(s)\n`;
+    if (mark_read) await chat.sendSeen().catch(() => {});
+
+    const truncated =
+      messages.length < limit
+        ? ` — this is all the history synced to this device, not necessarily the whole chat` +
+          (deep ? '' : '; pass deep:true to ask the phone for more')
+        : '';
+    const header =
+      `Chat: ${chat.name || chat.id._serialized}${chat.isGroup ? ' (group)' : ''} — ` +
+      `${lines.length} of up to ${limit} message(s)${truncated}.${syncNote}\n`;
+
     return text(lines.length ? header + lines.join('\n') : `${header}No messages in this chat.`);
+  }
+);
+
+server.registerTool(
+  'download_media',
+  {
+    title: 'Download a WhatsApp attachment',
+    description:
+      'Download the image, video, audio or document attached to one message and save it to disk. ' +
+      'Get the message id from get_messages — media messages always show theirs.',
+    inputSchema: {
+      message_id: z
+        .string()
+        .min(1)
+        .describe('Message id from get_messages, e.g. false_2082...@lid_3EB0...'),
+      out_dir: z
+        .string()
+        .optional()
+        .describe(`Directory to save into. Defaults to ${MEDIA_DIR}`),
+    },
+  },
+  async ({ message_id, out_dir }) => {
+    const c = await getClient();
+
+    const msg = await c.getMessageById(message_id).catch(() => null);
+    if (!msg) return text(`No message with id "${message_id}". Re-run get_messages to get a current id.`);
+    if (!msg.hasMedia) return text(`Message "${message_id}" has no attachment (type: ${msg.type}).`);
+
+    const media = await msg.downloadMedia();
+    if (!media?.data) {
+      return text(
+        `Could not download the attachment — WhatsApp may have expired it. ` +
+          `Open the chat on your phone to restore it, then retry.`
+      );
+    }
+
+    const dir = out_dir || MEDIA_DIR;
+    mkdirSync(dir, { recursive: true });
+
+    // Prefer WhatsApp's filename; fall back to the message id plus a mime-derived extension.
+    const fromMime = (media.mimetype || '').split('/')[1]?.split(';')[0] || 'bin';
+    const safeId = message_id.replace(/[^A-Za-z0-9._-]/g, '_').slice(-40);
+    const name = media.filename ? basename(media.filename) : `${safeId}.${fromMime}`;
+    const dest = join(dir, extname(name) ? name : `${name}.${fromMime}`);
+
+    const buf = Buffer.from(media.data, 'base64');
+    writeFileSync(dest, buf);
+
+    return text(`Saved ${msg.type} (${media.mimetype}, ${buf.length} bytes) to ${dest}`);
   }
 );
 
@@ -231,44 +376,74 @@ server.registerTool(
   {
     title: 'Send a WhatsApp message',
     description:
-      'Send a text message to one WhatsApp chat. This really delivers the message — ' +
-      'confirm the recipient and wording with the user first. The chat can be given as a ' +
-      'name (or part of one) or a full id; a full id works even if there is no thread yet.',
+      'Send a text and/or an attachment to one WhatsApp chat. This really delivers the message — ' +
+      'confirm the recipient and wording with the user first. The chat can be given as a name ' +
+      '(or part of one), a phone number, or a full id; a number with no existing thread is ' +
+      'checked against WhatsApp before anything is sent.',
     inputSchema: {
       chat: z
         .string()
         .min(1)
-        .describe('Chat name, part of a name, or a full id like 91XXXXXXXXXX@c.us'),
-      message: z.string().min(1).max(4096).describe('The message text to send'),
+        .describe('Chat name, part of a name, a phone number, or a full id'),
+      message: z.string().max(4096).optional().describe('The message text, or the media caption'),
+      media_path: z.string().optional().describe('Absolute path to a file to attach'),
+      reply_to: z
+        .string()
+        .optional()
+        .describe('Message id to quote in reply — get it from get_messages with show_ids:true'),
     },
   },
-  async ({ chat: chatRef, message }) => {
+  async ({ chat: chatRef, message, media_path, reply_to }) => {
     const c = await getClient();
     const ref = chatRef.trim();
 
-    // A full id can be addressed directly, even with no existing thread.
-    if (/@(c|g|lid)\.us$/i.test(ref)) {
-      await c.sendMessage(ref.toLowerCase(), message);
-      return text(`Sent to ${ref}.`);
+    if (!message && !media_path) {
+      return text('Nothing to send — provide `message`, `media_path`, or both.');
+    }
+
+    const options = {};
+    if (reply_to) options.quotedMessageId = reply_to;
+
+    let payload = message ?? '';
+    if (media_path) {
+      let media;
+      try {
+        media = MessageMedia.fromFilePath(media_path);
+      } catch (err) {
+        return text(`Could not read "${media_path}" — nothing sent. ${err.message}`);
+      }
+      if (message) options.caption = message;
+      payload = media;
     }
 
     const { chat, candidates } = await resolveChat(c, ref);
 
-    if (!chat) {
-      if (!candidates.length) {
-        return text(
-          `No chat matching "${chatRef}" — nothing sent. Try list_chats or search_contacts ` +
-            `to find the right name or id.`
-        );
-      }
-      const list = candidates.map((ch) => `- ${ch.name} — id: ${ch.id._serialized}`).join('\n');
-      return text(
-        `"${chatRef}" matches several chats — nothing sent. Call send_message again with one of these ids:\n${list}`
-      );
+    if (chat) {
+      await chat.sendMessage(payload, options);
+      return text(`Sent to ${chat.name || chat.id._serialized} (${chat.id._serialized}).`);
     }
 
-    await chat.sendMessage(message);
-    return text(`Sent to ${chat.name || chat.id._serialized} (${chat.id._serialized}).`);
+    // No thread yet: a bare number or a full id can still be addressed directly,
+    // but only after WhatsApp confirms the number exists.
+    const refDigits = digitsOf(ref.split('@')[0]);
+    if (looksLikeId(ref) || refDigits.length >= 6) {
+      let target = looksLikeId(ref) ? ref.toLowerCase() : null;
+
+      if (!target) {
+        const wid = await c.getNumberId(refDigits).catch(() => null);
+        if (!wid?._serialized) {
+          return text(
+            `${refDigits} is not a WhatsApp account (or is unreachable) — nothing sent.`
+          );
+        }
+        target = wid._serialized;
+      }
+
+      await c.sendMessage(target, payload, options);
+      return text(`Sent to ${target} (no previous thread).`);
+    }
+
+    return unresolved(chatRef, candidates, ' — nothing sent.');
   }
 );
 

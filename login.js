@@ -7,11 +7,19 @@
  *   Settings -> Linked devices -> Link a device
  *
  * The session is saved to .wwebjs_auth/ and reused by server.js.
- * Only one process may use that session dir at a time, so make sure
- * Claude Code's MCP server is not running while you do this.
+ * Only one process may use that session dir at a time; this refuses to start
+ * if Claude Code's MCP server already holds it, rather than corrupting it.
  */
 import qrcode from 'qrcode-terminal';
 import { createClient, AUTH_DIR } from './client.js';
+import { acquireLock } from './lock.js';
+
+try {
+  acquireLock('login.js');
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 
 const client = createClient();
 let sawQr = false;

@@ -6,6 +6,9 @@
  * `createWid()`, which throws for every group chat. Because the library maps
  * chats through `Promise.all`, one bad group takes down all of `getChats()`.
  *
+ * The same rename breaks message ids, so we normalize those too — otherwise
+ * every `msg.id._serialized` is undefined and no message can be fetched by id.
+ *
  * We replace `getChatModel` with a version that:
  *   - resolves the id through `_serialized ?? $1`
  *   - derives isGroup from the id suffix instead of group metadata
@@ -55,6 +58,26 @@ export async function applyRuntimePatches(client) {
       }
 
       delete model.msgs;
+      return model;
+    };
+
+    // Message ids suffer the same rename: the serialized form lives in `$1`,
+    // and the library's own getMessageModel overwrites `id.remote` with
+    // `undefined` when it can't read `_serialized` off the Wid. Normalize both,
+    // so ids round-trip through getMessageById() for replies and media.
+    const origGetMessageModel = window.WWebJS.getMessageModel;
+    window.WWebJS.getMessageModel = (message) => {
+      const model = origGetMessageModel(message);
+      if (model?.id && typeof model.id === 'object') {
+        const id = sid(model.id) ?? sid(message?.id) ?? message?.id?.toString?.();
+        if (!model.id._serialized && id) model.id._serialized = id;
+
+        if (model.id.remote === undefined || typeof model.id.remote === 'object') {
+          const remote =
+            sid(message?.id?.remote) ?? message?.id?.remote?.toString?.();
+          if (remote) model.id.remote = remote;
+        }
+      }
       return model;
     };
   });
