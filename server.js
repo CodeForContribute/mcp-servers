@@ -7,7 +7,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { launch, newPage, goto, settle, BASE } from './browser.js';
+import { launch, newPage, goto, settle, linkedInUrl } from './browser.js';
 import { acquireLock } from './lock.js';
 import { S } from './selectors.js';
 
@@ -409,9 +409,18 @@ server.registerTool(
       job: z.string().min(1).describe('A /jobs/view/ URL or the numeric job id'),
     },
   },
-  async ({ job }) =>
-    withPage(async (page) => {
-      const url = /^\d+$/.test(job.trim()) ? `${BASE}/jobs/view/${job.trim()}/` : job.trim();
+  async ({ job }) => {
+    // `job` is caller-supplied: accept a numeric id or a linkedin.com job URL,
+    // never an arbitrary address for this logged-in browser to fetch. Checked
+    // before the browser starts, so a bad URL costs nothing.
+    let url;
+    try {
+      url = linkedInUrl(job, '/jobs/view/', { slug: /^\d{1,20}$/ });
+    } catch (err) {
+      return text(err.message);
+    }
+
+    return withPage(async (page) => {
       await goto(page, url);
       await settle(3500);
 
@@ -457,7 +466,8 @@ server.registerTool(
           body || '(description not found)'
         }`
       );
-    })
+    });
+  }
 );
 
 /* ------------------------------------------------------------------ profiles */
@@ -471,11 +481,17 @@ server.registerTool(
       profile: z.string().min(1).describe('A linkedin.com/in/<slug> URL, or just the slug'),
     },
   },
-  async ({ profile }) =>
-    withPage(async (page) => {
-      const url = profile.includes('linkedin.com')
-        ? profile.trim()
-        : `${BASE}/in/${profile.trim().replace(/^\/+|\/+$/g, '')}/`;
+  async ({ profile }) => {
+    // A substring test for "linkedin.com" matched http://evil.tld/?x=linkedin.com;
+    // parse the URL and allow-list its host instead. Checked before launch.
+    let url;
+    try {
+      url = linkedInUrl(profile, '/in/');
+    } catch (err) {
+      return text(err.message);
+    }
+
+    return withPage(async (page) => {
       await goto(page, url);
       await settle(4000);
 
@@ -513,7 +529,8 @@ server.registerTool(
       return text(
         [name, '', data.header.slice(0, 400), '', ...sections].filter(Boolean).join('\n')
       );
-    })
+    });
+  }
 );
 
 server.registerTool(
