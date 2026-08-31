@@ -1,0 +1,16 @@
+{
+  "name": "linkedin-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server over a logged-in LinkedIn session: messages, jobs, profiles and feed",
+  "scripts": {
+    "login": "node login.js",
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "puppeteer-core": "^24.10.0",
+    "zod": "^4.5.4"
+  }
+}
