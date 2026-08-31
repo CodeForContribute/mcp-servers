@@ -55,6 +55,16 @@ with `show_ids: true`). A number with no existing thread is checked against
 WhatsApp with `getNumberId` before anything is sent, so a wrong number fails
 loudly instead of silently.
 
+**Replies are gated.** whatsapp-web.js drops a quote it can't use and sends the
+text anyway, turning a reply into a plain message with no error. Two things must
+hold: the id must resolve, and WhatsApp must consider the message replyable —
+which it does *not* until the server acks it, so a message sent seconds ago
+can't be quoted yet. `send_message` checks both up front and sends nothing if
+either fails, rather than delivering a silently downgraded message.
+
+Timestamps are whole seconds, so messages sent inside the same second can come
+back in an order WhatsApp chose, not the order you sent them.
+
 ## Notes
 
 - `send_message` really delivers — there is no draft or undo. Confirm recipient

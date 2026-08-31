@@ -168,6 +168,28 @@ function unresolved(chatRef, candidates, suffix = '') {
   return text(`"${chatRef}" matches several chats${suffix} Use one of these ids:\n${list}`);
 }
 
+/**
+ * Can this message actually be quoted? Mirrors the two conditions
+ * whatsapp-web.js checks inside its own send path, which it fails silently.
+ * Returns 'ok' | 'missing' | 'not-replyable'.
+ */
+async function quotability(c, messageId) {
+  return c.pupPage.evaluate(async (id) => {
+    const Msg = window.require('WAWebCollections').Msg;
+    let msg = Msg.get(id);
+    if (!msg) msg = (await Msg.getMessagesById([id]))?.messages?.[0];
+    if (!msg) return 'missing';
+
+    try {
+      const ReplyUtils = window.require('WAWebMsgReply');
+      const canReply = ReplyUtils ? ReplyUtils.canReplyMsg(msg.unsafe()) : msg.canReply();
+      return canReply ? 'ok' : 'not-replyable';
+    } catch {
+      return 'not-replyable';
+    }
+  }, messageId);
+}
+
 const server = new McpServer({ name: 'whatsapp', version: '1.1.0' });
 
 server.registerTool(
@@ -280,6 +302,11 @@ server.registerTool(
       }
     }
 
+    // The library only sorts when it has to trim, so messages can come back out
+    // of order. Sort by timestamp — note WhatsApp timestamps are whole seconds,
+    // so a burst sent within one second stays in the order WhatsApp gives us.
+    messages = [...messages].sort((a, b) => a.timestamp - b.timestamp);
+
     // Group messages need a per-sender lookup; cache it so a long thread
     // doesn't fire one request per message.
     const nameCache = new Map();
@@ -302,8 +329,16 @@ server.registerTool(
     for (const msg of messages) {
       // A media id is the only way to fetch the attachment, so always show it.
       const id = show_ids || msg.hasMedia ? ` [id: ${msg.id?._serialized ?? '?'}]` : '';
+
+      let quote = '';
+      if (msg.hasQuotedMsg) {
+        const quoted = await msg.getQuotedMessage().catch(() => null);
+        const snippet = quoted ? describeBody(quoted).replace(/\s+/g, ' ').slice(0, 40) : '';
+        quote = snippet ? `(replying to "${snippet}") ` : '(reply) ';
+      }
+
       lines.push(
-        `[${formatTimestamp(msg.timestamp)}] ${await senderName(msg)}: ${describeBody(msg)}${id}`
+        `[${formatTimestamp(msg.timestamp)}] ${await senderName(msg)}: ${quote}${describeBody(msg)}${id}`
       );
     }
 
@@ -347,7 +382,18 @@ server.registerTool(
     if (!msg) return text(`No message with id "${message_id}". Re-run get_messages to get a current id.`);
     if (!msg.hasMedia) return text(`Message "${message_id}" has no attachment (type: ${msg.type}).`);
 
-    const media = await msg.downloadMedia();
+    // A just-sent attachment isn't decryptable for a second or two, and the
+    // page-side error is a single minified letter — say something useful.
+    let media;
+    try {
+      media = await msg.downloadMedia();
+    } catch (err) {
+      return text(
+        `Could not download the attachment (${err.message || 'unknown error'}). ` +
+          `If the message was just sent, wait a moment and retry; otherwise WhatsApp ` +
+          `may have expired the media — open the chat on your phone to restore it.`
+      );
+    }
     if (!media?.data) {
       return text(
         `Could not download the attachment — WhatsApp may have expired it. ` +
@@ -402,7 +448,26 @@ server.registerTool(
     }
 
     const options = {};
-    if (reply_to) options.quotedMessageId = reply_to;
+    if (reply_to) {
+      // whatsapp-web.js drops a quote it can't use and sends the text anyway,
+      // so a reply would be silently downgraded to a plain message. Run the
+      // library's own two conditions first — the message must resolve AND be
+      // replyable, which it isn't until the server acks it.
+      const status = await quotability(c, reply_to);
+      if (status !== 'ok') {
+        const why =
+          status === 'missing'
+            ? `WhatsApp can't resolve that message id`
+            : `WhatsApp won't let it be quoted yet — a message sent in the last few ` +
+              `seconds isn't replyable until the server acknowledges it`;
+        return text(
+          `Cannot quote message "${reply_to}" — ${why}, so the reply would have gone out ` +
+            `as a plain message. Nothing sent. Wait a few seconds and retry, re-read the id ` +
+            `with get_messages, or drop reply_to to send it unquoted.`
+        );
+      }
+      options.quotedMessageId = reply_to;
+    }
 
     let payload = message ?? '';
     if (media_path) {
