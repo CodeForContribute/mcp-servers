@@ -36,29 +36,40 @@ let client = null;
 function getClient() {
   if (clientPromise) return clientPromise;
 
-  clientPromise = new Promise((resolve, reject) => {
-    // Claude Code spawns one server per session; only the first to actually
-    // boot WhatsApp may touch the profile.
-    let releaseLock;
-    try {
-      releaseLock = acquireLock(`whatsapp-mcp server.js`);
-    } catch (err) {
-      clientPromise = null;
-      return reject(err);
-    }
+  // Claude Code spawns one server per session; only the first to actually boot
+  // WhatsApp may touch the profile.
+  //
+  // The lock is taken out here rather than inside the Promise below. A Promise
+  // executor runs synchronously, so a `clientPromise = null` written from inside
+  // it is immediately overwritten by the outer `clientPromise = new Promise(...)`
+  // assignment — which used to cache the rejection forever and make every later
+  // call replay the first failure, naming a lock holder that had long since died.
+  // Rejecting before anything is cached means the next call genuinely retries.
+  let releaseLock;
+  try {
+    releaseLock = acquireLock('whatsapp-mcp server.js');
+  } catch (err) {
+    return Promise.reject(err);
+  }
 
+  clientPromise = new Promise((resolve, reject) => {
     const c = createClient();
-    const timer = setTimeout(() => {
-      reject(new Error(`WhatsApp Web did not become ready within ${READY_TIMEOUT_MS / 1000}s.`));
-    }, READY_TIMEOUT_MS);
+    let timer;
 
     const fail = (err) => {
       clearTimeout(timer);
       c.destroy().catch(() => {});
       releaseLock();
-      clientPromise = null; // allow a later retry
+      clientPromise = null; // async by now, so this assignment sticks
       reject(err);
     };
+
+    // Route the timeout through fail() too: rejecting directly would leave the
+    // lock held and the rejected promise cached, wedging the server for good.
+    timer = setTimeout(
+      () => fail(new Error(`WhatsApp Web did not become ready within ${READY_TIMEOUT_MS / 1000}s.`)),
+      READY_TIMEOUT_MS
+    );
 
     c.on('qr', () =>
       fail(
