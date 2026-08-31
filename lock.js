@@ -45,7 +45,7 @@ export function acquireLock(who) {
   const held = readLock();
   if (held && held.pid !== process.pid && isAlive(held.pid)) {
     throw new Error(
-      `The WhatsApp session is already in use by ${held.who} (pid ${held.pid}). ` +
+      `The Chrome profile is already in use by ${held.who} (pid ${held.pid}). ` +
         `Only one process can use ${AUTH_DIR} at a time. ` +
         `Stop that process first, then retry.`
     );

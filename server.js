@@ -256,17 +256,87 @@ server.registerTool(
 
       await settle(2500);
       const box = await waitAny(page, S.composeBox, { label: 'the message box' });
-      await page.click(box);
-      await page.type(box, message, { delay: 25 });
-      await settle(600);
+      const eventsBefore = await page.evaluate(
+        (sels) => document.querySelectorAll(sels.join(',')).length,
+        S.messageItem
+      );
 
-      const send = await waitAny(page, S.sendButton, { label: 'the send button' });
-      const disabled = await page.$eval(send, (b) => b.disabled === true).catch(() => false);
-      if (disabled) {
-        return text('The send button stayed disabled — nothing sent. LinkedIn may not have registered the text.');
+      await page.click(box);
+
+      // The composer keeps drafts between visits; anything left there would be
+      // prefixed to this message.
+      await page.$eval(box, (el) => {
+        el.focus();
+        document.execCommand('selectAll', false, null);
+      });
+      await page.keyboard.press('Backspace');
+      await settle(400);
+
+      // Enter SENDS in LinkedIn's composer, so typing a multi-line string with
+      // page.type would fire the message off one line at a time. Type each line
+      // and use Shift+Enter for the breaks. The low per-key delay also keeps the
+      // typing window short, so a long message can't outrun the page timeout.
+      const lines = message.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (i > 0) {
+          await page.keyboard.down('Shift');
+          await page.keyboard.press('Enter');
+          await page.keyboard.up('Shift');
+        }
+        if (lines[i]) await page.type(box, lines[i], { delay: 5 });
       }
-      await page.click(send);
-      await settle(2000);
+      await settle(800);
+
+      // Confirm the composer actually holds the whole message before sending.
+      const typed = await page.$eval(box, (el) => (el.innerText || '').trim().length).catch(() => 0);
+      if (typed < Math.floor(message.replace(/\n/g, '').length * 0.8)) {
+        return text(
+          `Only ${typed} of ~${message.length} characters reached the composer — nothing sent. ` +
+            `Retry, or send it by hand.`
+        );
+      }
+
+      // Enter is the composer's native send gesture. Clicking the Send button
+      // alone reports success but does not always actually deliver, so press
+      // Enter first and fall back to the button.
+      await page.keyboard.press('Enter');
+      await settle(2500);
+
+      // An emptied composer is NOT proof of delivery: on InMail threads the box
+      // clears while nothing is sent. The only trustworthy signal is the thread
+      // gaining a message.
+      const countEvents = async () =>
+        page.evaluate((sels) => document.querySelectorAll(sels.join(',')).length, S.messageItem);
+
+      const emptied = async () =>
+        (await page.$eval(box, (el) => (el.innerText || '').trim().length).catch(() => 1)) === 0;
+
+      if (!(await emptied())) {
+        const send = await waitAny(page, S.sendButton, { label: 'the send button' });
+        const disabled = await page.$eval(send, (b) => b.disabled === true).catch(() => false);
+        if (!disabled) {
+          await page.click(send);
+          await settle(2500);
+        }
+      }
+
+      if (!(await emptied())) {
+        return text(
+          `Could not send to ${opened.name} — the text is still sitting in the composer. ` +
+            `Nothing was delivered; the draft is there if you want to send it by hand.`
+        );
+      }
+
+      // Confirm the thread actually grew. Known failure: LinkedIn InMail threads
+      // accept the text, clear the composer, and deliver nothing.
+      await settle(1500);
+      if ((await countEvents()) <= eventsBefore) {
+        return text(
+          `NOT sent to ${opened.name}. The composer accepted the text and cleared, but the ` +
+            `thread gained no message — this is what LinkedIn InMail threads do, and a reply ` +
+            `there has to be sent by hand (or via its "Yes, interested…" quick reply).`
+        );
+      }
 
       return text(`Sent to ${opened.name}.`);
     })
@@ -598,7 +668,7 @@ server.registerTool(
 
       const editor = await waitAny(page, S.postEditor, { label: 'the post editor' });
       await page.click(editor);
-      await page.type(editor, body, { delay: 15 });
+      await page.type(editor, body, { delay: 5 });
       await settle(800);
 
       const submit = await waitAny(page, S.postSubmit, { label: 'the Post button' });
