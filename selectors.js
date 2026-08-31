@@ -50,6 +50,7 @@ export const S = {
   feedText: ['.update-components-text', '.feed-shared-update-v2__description'],
 
   postTrigger: ['.share-box-feed-entry__trigger', 'button.share-box-feed-entry__trigger'],
-  postEditor: ['.ql-editor', 'div[role="textbox"][contenteditable="true"]'],
+  // LinkedIn moved the composer from Quill (.ql-editor) to TipTap/ProseMirror.
+  postEditor: ['.ProseMirror[contenteditable="true"]', 'div[role="textbox"][contenteditable="true"]', '.ql-editor'],
   postSubmit: ['.share-actions__primary-action', 'button.share-actions__primary-action'],
 };

@@ -661,23 +661,47 @@ server.registerTool(
   },
   async ({ body }) =>
     withPage(async (page) => {
-      await goto(page, '/feed/');
-      const trigger = await waitAny(page, S.postTrigger, { label: 'the "Start a post" button' });
-      await page.click(trigger);
-      await settle(2000);
+      // Go straight to the composer. The old "Start a post" trigger on /feed/ is
+      // now a div with per-build hashed classes, so clicking it by class breaks;
+      // this URL redirects to /sharing/compose and skips the trigger entirely.
+      await goto(page, '/feed/?shareActive=true');
+      await settle(4000);
 
       const editor = await waitAny(page, S.postEditor, { label: 'the post editor' });
       await page.click(editor);
-      await page.type(editor, body, { delay: 5 });
-      await settle(800);
 
-      const submit = await waitAny(page, S.postSubmit, { label: 'the Post button' });
-      const disabled = await page.$eval(submit, (b) => b.disabled === true).catch(() => false);
-      if (disabled) {
-        return text('The Post button stayed disabled — nothing published.');
+      // Enter is a newline in the post editor (unlike the message composer), so
+      // the body can be typed in one go.
+      await page.type(editor, body, { delay: 5 });
+      await settle(1000);
+
+      const typed = await page.$eval(editor, (el) => (el.innerText || '').trim().length).catch(() => 0);
+      if (typed < Math.floor(body.length * 0.8)) {
+        return text(`Only ${typed} of ~${body.length} characters reached the editor — nothing published.`);
       }
-      await page.click(submit);
-      await settle(3000);
+
+      // The Post button's classes are hashed per build; its label is not.
+      const clicked = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll('button')].find(
+          (b) => b.offsetParent && /^post$/i.test((b.innerText || '').trim()) && !b.disabled
+        );
+        if (!btn) return false;
+        btn.click();
+        return true;
+      });
+      if (!clicked) {
+        return text('The Post button stayed disabled or was not found — nothing published.');
+      }
+      await settle(4000);
+
+      // Publishing tears the composer down. If the editor is still sitting there
+      // with the text in it, nothing went out.
+      const stillOpen = await page
+        .$eval(S.postEditor[0], (el) => (el.innerText || '').trim().length > 0)
+        .catch(() => false);
+      if (stillOpen) {
+        return text('NOT published — the text is still in the composer.');
+      }
 
       return text('Published to your LinkedIn feed.');
     })
