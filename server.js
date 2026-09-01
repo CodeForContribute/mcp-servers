@@ -6,7 +6,7 @@
  * stdout is reserved for JSON-RPC — everything else goes to stderr.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, extname, basename } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -15,6 +15,7 @@ import wweb from 'whatsapp-web.js';
 import { createClient } from './client.js';
 import { applyRuntimePatches } from './patch.js';
 import { acquireLock } from './lock.js';
+import { resolveOutDir, resolveSendFile, safeFilename, uniqueDest } from './paths.js';
 
 const { MessageMedia } = wweb;
 
@@ -35,29 +36,40 @@ let client = null;
 function getClient() {
   if (clientPromise) return clientPromise;
 
-  clientPromise = new Promise((resolve, reject) => {
-    // Claude Code spawns one server per session; only the first to actually
-    // boot WhatsApp may touch the profile.
-    let releaseLock;
-    try {
-      releaseLock = acquireLock(`whatsapp-mcp server.js`);
-    } catch (err) {
-      clientPromise = null;
-      return reject(err);
-    }
+  // Claude Code spawns one server per session; only the first to actually boot
+  // WhatsApp may touch the profile.
+  //
+  // The lock is taken out here rather than inside the Promise below. A Promise
+  // executor runs synchronously, so a `clientPromise = null` written from inside
+  // it is immediately overwritten by the outer `clientPromise = new Promise(...)`
+  // assignment — which used to cache the rejection forever and make every later
+  // call replay the first failure, naming a lock holder that had long since died.
+  // Rejecting before anything is cached means the next call genuinely retries.
+  let releaseLock;
+  try {
+    releaseLock = acquireLock('whatsapp-mcp server.js');
+  } catch (err) {
+    return Promise.reject(err);
+  }
 
+  clientPromise = new Promise((resolve, reject) => {
     const c = createClient();
-    const timer = setTimeout(() => {
-      reject(new Error(`WhatsApp Web did not become ready within ${READY_TIMEOUT_MS / 1000}s.`));
-    }, READY_TIMEOUT_MS);
+    let timer;
 
     const fail = (err) => {
       clearTimeout(timer);
       c.destroy().catch(() => {});
       releaseLock();
-      clientPromise = null; // allow a later retry
+      clientPromise = null; // async by now, so this assignment sticks
       reject(err);
     };
+
+    // Route the timeout through fail() too: rejecting directly would leave the
+    // lock held and the rejected promise cached, wedging the server for good.
+    timer = setTimeout(
+      () => fail(new Error(`WhatsApp Web did not become ready within ${READY_TIMEOUT_MS / 1000}s.`)),
+      READY_TIMEOUT_MS
+    );
 
     c.on('qr', () =>
       fail(
@@ -372,10 +384,22 @@ server.registerTool(
       out_dir: z
         .string()
         .optional()
-        .describe(`Directory to save into. Defaults to ${MEDIA_DIR}`),
+        .describe(
+          `Directory to save into, defaulting to ${MEDIA_DIR}. Must sit inside an ` +
+            `allowed directory (see WHATSAPP_MCP_FILE_ROOTS).`
+        ),
     },
   },
   async ({ message_id, out_dir }) => {
+    // Confine the destination before anything else: a bad out_dir should not
+    // cost a WhatsApp Web boot, and must never reach mkdir/writeFile.
+    let dir;
+    try {
+      dir = resolveOutDir(out_dir, MEDIA_DIR);
+    } catch (err) {
+      return text(`${err.message} Nothing was written.`);
+    }
+
     const c = await getClient();
 
     const msg = await c.getMessageById(message_id).catch(() => null);
@@ -401,14 +425,17 @@ server.registerTool(
       );
     }
 
-    const dir = out_dir || MEDIA_DIR;
+    // The filename comes from the sender, so it is sanitized too.
     mkdirSync(dir, { recursive: true });
 
     // Prefer WhatsApp's filename; fall back to the message id plus a mime-derived extension.
     const fromMime = (media.mimetype || '').split('/')[1]?.split(';')[0] || 'bin';
     const safeId = message_id.replace(/[^A-Za-z0-9._-]/g, '_').slice(-40);
-    const name = media.filename ? basename(media.filename) : `${safeId}.${fromMime}`;
-    const dest = join(dir, extname(name) ? name : `${name}.${fromMime}`);
+    const fallback = `${safeId}.${fromMime}`;
+    let name = safeFilename(media.filename || fallback, fallback);
+    if (!name.includes('.')) name = `${name}.${fromMime}`;
+    // Never clobber an existing file.
+    const dest = uniqueDest(dir, name);
 
     const buf = Buffer.from(media.data, 'base64');
     writeFileSync(dest, buf);
@@ -432,7 +459,13 @@ server.registerTool(
         .min(1)
         .describe('Chat name, part of a name, a phone number, or a full id'),
       message: z.string().max(4096).optional().describe('The message text, or the media caption'),
-      media_path: z.string().optional().describe('Absolute path to a file to attach'),
+      media_path: z
+        .string()
+        .optional()
+        .describe(
+          'Absolute path to a file to attach. Must sit inside an allowed directory ' +
+            '(by default ~/Downloads, ~/Documents, ~/Desktop, ~/Pictures, or the server media dir).'
+        ),
       reply_to: z
         .string()
         .optional()
@@ -440,12 +473,23 @@ server.registerTool(
     },
   },
   async ({ chat: chatRef, message, media_path, reply_to }) => {
-    const c = await getClient();
-    const ref = chatRef.trim();
-
     if (!message && !media_path) {
       return text('Nothing to send — provide `message`, `media_path`, or both.');
     }
+
+    // An absolute path from the caller is an arbitrary-read primitive unless it
+    // is confined; anything sent here leaves the machine. Check before booting.
+    let src = null;
+    if (media_path) {
+      try {
+        src = resolveSendFile(media_path, MEDIA_DIR);
+      } catch (err) {
+        return text(`${err.message} Nothing sent.`);
+      }
+    }
+
+    const c = await getClient();
+    const ref = chatRef.trim();
 
     const options = {};
     if (reply_to) {
@@ -473,7 +517,7 @@ server.registerTool(
     if (media_path) {
       let media;
       try {
-        media = MessageMedia.fromFilePath(media_path);
+        media = MessageMedia.fromFilePath(src);
       } catch (err) {
         return text(`Could not read "${media_path}" — nothing sent. ${err.message}`);
       }

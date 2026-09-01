@@ -19,12 +19,9 @@ export function createClient() {
     puppeteer: {
       headless: true,
       executablePath: CHROME,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-      ],
+      // No --no-sandbox: WhatsApp Web is remote content, and the renderer
+      // sandbox is the boundary that keeps a page exploit off this machine.
+      args: ['--disable-dev-shm-usage', '--disable-gpu'],
     },
   });
 }
