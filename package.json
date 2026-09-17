@@ -1,0 +1,19 @@
+{
+  "name": "mcp-servers",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP servers for the accounts this machine is logged into: WhatsApp, Instagram and LinkedIn",
+  "workspaces": [
+    "shared",
+    "packages/*"
+  ],
+  "scripts": {
+    "whatsapp": "node packages/whatsapp/server.js",
+    "instagram": "node packages/instagram/server.js",
+    "linkedin": "node packages/linkedin/server.js",
+    "whatsapp:login": "node packages/whatsapp/login.js",
+    "linkedin:login": "node packages/linkedin/login.js",
+    "instagram:setup": "node packages/instagram/setup.js"
+  }
+}

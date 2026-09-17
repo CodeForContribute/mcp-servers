@@ -1,0 +1,8 @@
+node_modules/
+
+# Live session state — never committed, never shared.
+packages/whatsapp/.wwebjs_auth/
+packages/whatsapp/.wwebjs_cache/
+packages/whatsapp/media/
+packages/linkedin/.chrome-profile/
+.env
