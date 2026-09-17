@@ -1,5 +1,5 @@
 {
-  "name": "instagram-mcp",
+  "name": "@mcp/instagram",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@mcp/shared": "*",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "zod": "^4.5.4"
   }

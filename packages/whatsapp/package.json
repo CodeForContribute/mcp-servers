@@ -1,5 +1,5 @@
 {
-  "name": "whatsapp-mcp",
+  "name": "@mcp/whatsapp",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,6 +9,7 @@
     "start": "node server.js"
   },
   "dependencies": {
+    "@mcp/shared": "*",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "qrcode-terminal": "^0.12.0",
     "whatsapp-web.js": "^1.34.7",

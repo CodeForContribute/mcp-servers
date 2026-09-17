@@ -1,0 +1,14 @@
+{
+  "name": "@mcp/shared",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Code every MCP server in this repo needs: a CLI harness and a single-writer lock",
+  "exports": {
+    "./call.js": "./call.js",
+    "./lock.js": "./lock.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0"
+  }
+}
